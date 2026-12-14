@@ -1,0 +1,793 @@
+---
+title: "Madrid Train Bombing Network Analysis"
+subtitle: "Similarity, dissimilarity and cell detection in the Rodriguez (2004) network"
+author: "Network Science Assessment"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    theme: flatly
+    highlight: tango
+    df_print: kable
+    code_folding: show
+    self_contained: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 10, fig.height = 7, dpi = 110
+)
+```
+
+# 1. Overview & data preparation
+
+This report analyses the network of people linked to the **11 March 2004 Madrid
+commuter-train bombings**, reconstructed by Jose A. Rodriguez (University of
+Barcelona) from press coverage in *El País* and *El Mundo*. The network contains
+suspects **and their relatives**, so not every node is an alleged participant.
+
+Each tie carries a **strength from 1 to 4**: how many of the four kinds of
+link Rodriguez recorded connect the two people:
+
+1. Trust and friendship (contact, kinship, links through the telephone centre)
+2. Ties to Al Qaeda and Osama Bin Laden
+3. Taking part together in training camps or wars
+4. Taking part together in earlier attacks (11 September, Casablanca)
+
+The methods come from the course lessons on **similarity** (cosine, Pearson,
+global similarity and heterogeneity) and **signed networks** (structural
+balance and blockmodeling).
+
+## Load libraries and data
+
+```{r libraries}
+library(igraph)
+library(dplyr)
+library(tibble)
+library(knitr)
+library(cluster)   # silhouette widths, used to check the cluster solution
+library(ggraph)    # signed-network plot, in the style of the signed-networks lesson
+```
+
+```{r load-data}
+# nodes.csv: id, name    ties.csv: from, to, weight (1-4)
+# Both files must be in the same folder as this .Rmd.
+nodes <- read.csv("nodes.csv", stringsAsFactors = FALSE, fileEncoding = "UTF-8")
+ties  <- read.csv("ties.csv",  stringsAsFactors = FALSE)
+
+head(nodes)
+head(ties)
+```
+
+## Build the weighted, undirected graph
+
+Three details matter here:
+
+* **Names.** `graph_from_data_frame()` uses the *first* column of `vertices` as
+  the vertex name, so an `id` column would become the name. The names are
+  stored as a separate `label` attribute and then copied into `name`.
+* **Duplicate ties.** Some exports of this dataset list every undirected tie
+  twice (A–B and B–A). Summing duplicates would double every strength and
+  push it outside the 1–4 scale, so duplicates are merged with `max`.
+* **Isolates.** People with no recorded ties have no neighbourhood to compare,
+  so their cosine similarity is undefined (0/0). They are reported and then
+  set aside for the similarity and clustering steps.
+
+```{r build-graph}
+colnames(nodes)[1:2] <- c("id", "label")
+nodes$label <- trimws(nodes$label)
+
+colnames(ties)[1:2] <- c("from", "to")
+if (ncol(ties) >= 3) colnames(ties)[3] <- "weight" else ties$weight <- 1
+
+g_full <- graph_from_data_frame(d = ties[, c("from", "to", "weight")],
+                                vertices = nodes, directed = FALSE)
+V(g_full)$name <- V(g_full)$label
+
+# Merge duplicate ties without inflating strength; drop self-loops
+g_full <- simplify(g_full, remove.multiple = TRUE, remove.loops = TRUE,
+                   edge.attr.comb = list(weight = "max", "ignore"))
+
+isolates <- V(g_full)$name[degree(g_full) == 0]
+g <- delete_vertices(g_full, degree(g_full) == 0)
+
+tibble(
+  Measure = c("People in the data", "Ties (unique)", "Isolates (no ties)",
+              "People analysed", "Density", "Connected components (analysed)"),
+  Value   = c(vcount(g_full), ecount(g_full), length(isolates),
+              vcount(g), round(edge_density(g), 3), components(g)$no)
+)
+
+table(`Tie strength` = E(g)$weight)
+```
+
+The isolates set aside are: `r paste(isolates, collapse = ", ")`.
+
+---
+
+# 2. Challenge 1: Pairwise similarity and dissimilarity
+
+The similarity lesson rests on one idea: **two nodes are similar if they share
+many neighbours**. Each person $i$ is represented by row $A_i$ of the
+weighted adjacency matrix ($A_{ij}$ = tie strength, 1–4), and two people are
+compared by comparing their rows.
+
+## The lesson's `similarity()` function
+
+This is the function from the lesson. The only change is the `weights`
+argument, so that the tie strengths (1–4) enter the adjacency matrix instead
+of plain 0/1 values. With `weights = NULL` it behaves exactly like the
+lesson's version.
+
+```{r similarity-function}
+similarity = function(g, type = "cosine", mode = "col", weights = "weight") {
+  A = as_adjacency_matrix(g, attr = weights, sparse = FALSE)
+  if (mode == "row") {A = t(A)}
+  if (type == "cosine") {
+    euclidean = function(x) {sqrt(x %*% x)}
+    d = apply(A, 2, euclidean)
+    D = diag(1/d)
+    S = D %*% t(A) %*% A %*% D
+  }
+  if (type == "pearson") {
+    S = cor(A)
+  }
+  dimnames(S) = list(V(g)$name, V(g)$name)
+  return(S)
+}
+```
+
+Two measures from the lesson are used:
+
+* **Cosine similarity**, the cosine of the angle between $A_i$ and $A_j$:
+$$
+\sigma_{ij} = \frac{\sum_k A_{ik} A_{jk}}{\sqrt{\sum_k A_{ik}^2}\,\sqrt{\sum_k A_{jk}^2}}
+\quad\in [0, 1].
+$$
+  For 0/1 ties this reduces to $n_{ij}/\sqrt{k_i k_j}$: the number of shared
+  neighbours divided by the geometric mean of the two degrees.
+* **Pearson similarity**, the correlation between $A_i$ and $A_j$, which runs
+  from $-1$ to $1$. Its numerator (for 0/1 ties) is
+  $\text{cov}(A_i, A_j) = n_{ij} - k_i k_j / n$: the observed number of shared
+  neighbours minus the number **expected by chance**. A positive value means
+  more shared neighbours than chance (similar). A negative value means fewer
+  than chance (**dissimilar**).
+
+Cosine has no natural "dissimilar" side: all pairs with no shared neighbour
+tie at 0. Pearson does, so it is used to rank dissimilarity, and
+$1 - \text{cosine}$ is used as the distance for clustering in Challenge 2.
+
+```{r compute-similarity}
+cos_sim  <- similarity(g, type = "cosine")
+pear_sim <- similarity(g, type = "pearson")
+adj_mat  <- as_adjacency_matrix(g, attr = "weight", sparse = FALSE)
+
+# One row per unordered pair
+idx <- which(upper.tri(cos_sim), arr.ind = TRUE)
+pair_df <- tibble(
+  Person_1          = rownames(cos_sim)[idx[, 1]],
+  Person_2          = colnames(cos_sim)[idx[, 2]],
+  Directly_Tied     = adj_mat[idx] > 0,
+  Shared_Contacts   = (tcrossprod(adj_mat > 0))[idx],
+  Cosine            = cos_sim[idx],
+  Pearson           = pear_sim[idx],
+  Dissimilarity     = 1 - cos_sim[idx]
+) %>%
+  arrange(desc(Cosine))
+
+summary(pair_df[, c("Cosine", "Pearson")])
+```
+
+## Most similar pairs
+
+```{r top-similar}
+top_similar <- pair_df %>% slice_head(n = 15)
+
+kable(top_similar, digits = 3,
+      caption = "Top 15 most similar pairs (cosine similarity)")
+```
+
+```{r similar-interpretation, echo = FALSE}
+perfect    <- pair_df %>% filter(Cosine > 0.9999)
+top15_tied <- sum(top_similar$Directly_Tied)
+```
+
+**How to read this table.** Only **`r nrow(perfect)`** pair has a cosine of
+exactly 1 (`r paste(perfect$Person_1, "and", perfect$Person_2, collapse = "; ")`).
+Each of the two has a single tie, to the same person, so they hold identical
+but peripheral positions without being tied to each other.
+
+The remaining top pairs are more meaningful. **`r top15_tied` of the top 15
+are also directly tied** and share around 9–11 contacts. They are members of
+tight, nearly complete cliques, where everyone knows everyone else and so
+everyone has almost the same neighbourhood:
+
+* Mohamed Atta, Ramzi Binalshibh, Said Bahaji, Shakur and Abu Musad
+  Alsakaoui form the group with ties to Al Qaeda and the 11 September
+  attacks;
+* Vinay Kholy, Suresh Kumar and Basel Ghayoun are linked through the
+  telephone-centre contacts;
+* Jamal and Hamid Ahmidan are a family pair with the largest overlap
+  (11 shared contacts).
+
+The Pearson ranking corrects cosine for chance. It favours pairs whose
+overlap is large **relative to what their degrees would produce at random**:
+
+```{r top-similar-pearson}
+pair_df %>%
+  arrange(desc(Pearson)) %>%
+  slice_head(n = 10) %>%
+  kable(digits = 3, caption = "Top 10 most similar pairs (Pearson similarity)")
+
+cat("Rank correlation between cosine and Pearson over all pairs:",
+    round(cor(pair_df$Cosine, pair_df$Pearson, method = "spearman"), 3), "\n")
+```
+
+## Most dissimilar pairs
+
+```{r dissimilar-count}
+n_zero <- sum(pair_df$Cosine < 1e-12)
+cat("Pairs with zero cosine similarity (no shared contacts):", n_zero,
+    "out of", nrow(pair_df),
+    sprintf("(%.1f%%)\n", 100 * n_zero / nrow(pair_df)))
+```
+
+With cosine, more than half of all pairs tie at the maximum dissimilarity
+(similarity 0), so cosine cannot say which of them are *most* dissimilar.
+**Pearson similarity can.** Its most negative values belong to pairs who
+share far fewer contacts than their degrees would lead us to expect. These
+are typically two well-connected people who move in completely separate
+circles.
+
+```{r top-dissimilar}
+pair_df %>%
+  arrange(Pearson) %>%
+  slice_head(n = 15) %>%
+  select(Person_1, Person_2, Directly_Tied, Shared_Contacts, Cosine, Pearson) %>%
+  kable(digits = 3,
+        caption = "Top 15 most dissimilar pairs (most negative Pearson similarity)")
+```
+
+A second kind of dissimilarity matters for a covert network: people who are
+**tied to each other but share no other contacts**. They know each other but
+belong to different circles, so they act as **bridges** between groups.
+
+```{r bridges}
+pair_df %>%
+  filter(Directly_Tied, Cosine < 1e-12) %>%
+  arrange(Pearson) %>%
+  slice_head(n = 10) %>%
+  select(Person_1, Person_2, Shared_Contacts, Cosine, Pearson) %>%
+  kable(digits = 3,
+        caption = "Directly tied pairs with no shared contacts (bridges between circles)")
+```
+
+```{r similarity-hist, fig.height = 4.5}
+par(mfrow = c(1, 2), mar = c(4.5, 4.5, 3, 1))
+hist(pair_df$Cosine, breaks = 40, col = "#377EB8", border = "white",
+     main = "Cosine similarity", xlab = "Cosine", ylab = "Number of pairs")
+hist(pair_df$Pearson, breaks = 40, col = "#E41A1C", border = "white",
+     main = "Pearson similarity", xlab = "Pearson", ylab = "Number of pairs")
+abline(v = 0, lty = 2)
+```
+
+## Global similarity
+
+Cosine and Pearson are **local**: they only count paths of length two
+(shared neighbours). The lesson's **global similarity** also counts longer
+paths. Two people are similar if their neighbours are similar to each other:
+
+$$
+\sigma = \alpha A \sigma + I
+\quad\Longrightarrow\quad
+\sigma = \sum_{k=0}^{\infty} (\alpha A)^k = (I - \alpha A)^{-1},
+$$
+
+where a path of length $k$ is discounted by $\alpha^k$. As in the lesson,
+$\alpha = 0.85 / \rho(A)$, with $\rho(A)$ the spectral radius of $A$, so the
+series converges.
+
+```{r global-similarity}
+alpha <- 0.85 / max(abs(eigen(adj_mat, symmetric = TRUE, only.values = TRUE)$values))
+I     <- diag(1, vcount(g))
+S_glob <- solve(I - alpha * adj_mat)
+S_glob <- S_glob - diag(diag(S_glob))
+dimnames(S_glob) <- dimnames(adj_mat)
+
+pair_df$Global <- S_glob[cbind(match(pair_df$Person_1, V(g)$name),
+                               match(pair_df$Person_2, V(g)$name))]
+
+pair_df %>%
+  filter(Shared_Contacts == 0, !Directly_Tied) %>%
+  arrange(desc(Global)) %>%
+  slice_head(n = 10) %>%
+  select(Person_1, Person_2, Shared_Contacts, Cosine, Global) %>%
+  kable(digits = 3,
+        caption = "Pairs with NO shared contacts that are still globally similar")
+```
+
+These pairs have a cosine of 0, but they sit close together through longer
+chains of contacts. Local measures miss this kind of indirect similarity.
+
+The lesson also notes that a node's **total** global similarity is its
+**Katz centrality**: a node is central if it is similar to many others.
+
+```{r katz}
+katz <- sort(rowSums(S_glob), decreasing = TRUE)
+kable(tibble(Person = names(katz), Katz_Centrality = katz) %>% slice_head(n = 10),
+      digits = 2, caption = "Top 10 by Katz centrality (row sums of the global similarity matrix)")
+```
+
+---
+
+# 3. Challenge 2: Finding cells by clustering on dissimilarity
+
+The dissimilarity $d_{ij} = 1 - \sigma_{ij}$ (one minus cosine) is used as a
+distance for agglomerative **hierarchical clustering** with Ward's method
+(`ward.D2`). Ward's method merges the two groups whose union adds the least
+within-group variance, which tends to give compact, balanced groups.
+
+```{r hclust}
+dissim <- 1 - cos_sim
+diag(dissim) <- 0
+dist_obj <- as.dist(dissim)
+hc <- hclust(dist_obj, method = "ward.D2")
+```
+
+## Choosing the number of cells
+
+The number of cells is chosen from the data rather than fixed in advance.
+For each $k$ from 2 to 10 the report records:
+
+* **Modularity** $Q$ of the partition on the weighted network: how much more
+  tie strength falls *inside* the cells than chance would predict. This is
+  the main criterion, because cells are meant to be dense groups of
+  co-operating people.
+* **Mean silhouette width** on the dissimilarity matrix: how much closer each
+  person is to their own cell than to the nearest other cell.
+
+```{r choose-k}
+k_grid <- 2:10
+k_eval <- tibble(
+  k          = k_grid,
+  Modularity = sapply(k_grid, function(k)
+                 modularity(g, cutree(hc, k), weights = E(g)$weight)),
+  Silhouette = sapply(k_grid, function(k)
+                 mean(silhouette(cutree(hc, k), dist_obj)[, "sil_width"])),
+  Cell_Sizes = sapply(k_grid, function(k)
+                 paste(sort(table(cutree(hc, k)), decreasing = TRUE), collapse = " / "))
+)
+
+k_cells <- k_eval$k[which.max(k_eval$Modularity)]
+
+kable(k_eval, digits = 3,
+      caption = "Cluster solutions compared (highest modularity chosen)")
+```
+
+```{r choose-k-plot, fig.height = 4.5}
+par(mar = c(4.5, 4.5, 3, 4.5))
+plot(k_eval$k, k_eval$Modularity, type = "b", pch = 19, col = "#E41A1C",
+     xlab = "Number of cells (k)", ylab = "Modularity Q",
+     main = "Choosing k: modularity (red) and silhouette (blue)")
+abline(v = k_cells, lty = 2, col = "grey50")
+par(new = TRUE)
+plot(k_eval$k, k_eval$Silhouette, type = "b", pch = 17, col = "#377EB8",
+     axes = FALSE, xlab = "", ylab = "")
+axis(4); mtext("Mean silhouette width", side = 4, line = 3)
+```
+
+Modularity peaks at **k = `r k_cells`**
+(Q = `r round(max(k_eval$Modularity), 3)`). Silhouette width keeps rising
+slowly with $k$, as it usually does when the groups get smaller, so it does
+not give a clear peak of its own. **`r k_cells` cells** are used.
+
+## Dendrogram
+
+```{r dendrogram, fig.height = 8, fig.width = 13}
+cell_palette <- c("#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00",
+                  "#A65628", "#F781BF", "#999999", "#66C2A5", "#FFD92F")
+cells_left_to_right <- unique(cutree(hc, k = k_cells)[hc$order])
+
+par(mar = c(1, 4, 3, 1))
+plot(hc, labels = V(g)$name, cex = 0.6, hang = -1,
+     main = "Hierarchical clustering of the Madrid bombing network (Ward.D2)",
+     xlab = "", sub = "", ylab = "Ward linkage height (on 1 - cosine similarity)")
+# Box colours match the cell colours used in the network plot
+rect.hclust(hc, k = k_cells, border = cell_palette[cells_left_to_right])
+```
+
+```{r assign-cells}
+V(g)$cell <- cutree(hc, k = k_cells)
+```
+
+## Cell composition
+
+```{r cell-summary}
+cell_members <- tibble(
+  Name              = V(g)$name,
+  Cell              = V(g)$cell,
+  Degree            = degree(g),
+  Weighted_Strength = strength(g, weights = E(g)$weight)
+) %>%
+  arrange(Cell, desc(Weighted_Strength))
+
+# Share of each cell's tie strength that stays inside the cell
+internal_share <- sapply(sort(unique(V(g)$cell)), function(c) {
+  inc <- incident_edges(g, V(g)[cell == c])
+  e   <- unique(unlist(inc))
+  ends <- ends(g, e, names = FALSE)
+  w    <- E(g)$weight[e]
+  inside <- V(g)$cell[ends[, 1]] == c & V(g)$cell[ends[, 2]] == c
+  sum(w[inside]) / sum(w)
+})
+
+cell_members %>%
+  group_by(Cell) %>%
+  summarise(
+    Members               = n(),
+    Key_Figures           = paste(head(Name, 4), collapse = ", "),
+    Avg_Weighted_Strength = round(mean(Weighted_Strength), 2),
+    .groups = "drop"
+  ) %>%
+  mutate(Internal_Tie_Share = round(internal_share, 2)) %>%
+  kable(caption = "Summary of the detected cells (key figures = highest weighted strength)")
+```
+
+`Internal_Tie_Share` is the fraction of a cell's tie strength that links
+members of the *same* cell. Values near 1 mean a closed, self-contained
+group; lower values mean a cell whose members act more as connectors to the
+rest of the network.
+
+<details>
+<summary><strong>Full membership list (click to expand)</strong></summary>
+
+```{r full-membership}
+kable(cell_members, caption = "Every analysed person and their cell")
+```
+
+</details>
+
+## Network visualisation by cell
+
+```{r network-plot, fig.width = 12, fig.height = 10}
+V(g)$color <- cell_palette[V(g)$cell]
+
+node_sizes  <- 4 + 1.3 * sqrt(strength(g, weights = E(g)$weight))
+edge_widths <- E(g)$weight * 0.9
+
+set.seed(42)  # reproducible Fruchterman-Reingold layout
+layout_fr <- layout_with_fr(g, weights = E(g)$weight)
+
+par(mar = c(1, 1, 3, 1))
+plot(g,
+     layout             = layout_fr,
+     vertex.color       = V(g)$color,
+     vertex.size        = node_sizes,
+     vertex.frame.color = "white",
+     vertex.label       = V(g)$name,
+     vertex.label.cex   = 0.6,
+     vertex.label.color = "black",
+     vertex.label.dist  = 0.5,
+     edge.width         = edge_widths,
+     edge.color         = adjustcolor("gray45", alpha.f = 0.5),
+     main = "Madrid train bombing network: cells from dissimilarity clustering")
+
+legend("bottomleft", legend = paste("Cell", 1:k_cells),
+       col = cell_palette[1:k_cells], pch = 19, pt.cex = 1.8,
+       bty = "n", title = "Detected cells")
+```
+
+## Cross-check with the signed-networks lesson
+
+The Pearson similarity matrix is **signed**: positive for pairs that are
+more similar than chance and negative for pairs that are less similar. Taking
+the sign of every pair gives a **signed complete graph**, where
+"similar" plays the role of *friend* and "dissimilar" the role of *enemy*.
+
+The signed-networks lesson then gives two useful tools:
+
+* **Structural balance.** By the Balance Theorem, a complete signed graph is
+  balanced if and only if it splits into groups that are positive inside and
+  negative between. Here that would mean people fall cleanly into groups of
+  structurally similar members. The **triangle index** and **walk index**
+  from the lesson measure how close the network is to that ideal.
+* **Signed blockmodeling.** This finds the partition into $k$ groups with the
+  fewest "violations": negative pairs inside a group plus positive pairs
+  between groups. It is a completely different route to cells, so agreement
+  with the hierarchical clustering supports both results.
+
+`signnet` provides these measures, but the functions below implement the
+lesson's formulas directly, so the report also runs without it.
+
+```{r signed-functions}
+# Triangle index: share of balanced triangles (lesson formula)
+#   T = (tr(A^3) + tr(|A|^3)) / (2 tr(|A|^3))
+triangle_index <- function(A) {
+  B <- abs(A)
+  t_signed   <- sum(diag(A %*% A %*% A))
+  t_unsigned <- sum(diag(B %*% B %*% B))
+  (t_signed + t_unsigned) / (2 * t_unsigned)
+}
+
+# Walk index (Estrada): K = sum(exp(eigen(A))) / sum(exp(eigen(|A|)))
+# computed with log-sum-exp so that large eigenvalues do not overflow
+walk_index <- function(A) {
+  lse <- function(x) max(x) + log(sum(exp(x - max(x))))
+  l <- eigen(A,      symmetric = TRUE, only.values = TRUE)$values
+  m <- eigen(abs(A), symmetric = TRUE, only.values = TRUE)$values
+  exp(lse(l) - lse(m))
+}
+
+# Signed blockmodel: k groups minimising
+#   (negative ties inside groups) + (positive ties between groups).
+# With k = 2 the minimum is the frustration number (edges to delete for balance).
+# The search is NP-hard, so this uses greedy local moves with many random restarts;
+# like signnet, it returns an upper bound on the violations.
+signed_blockmodel_ls <- function(A, k, restarts = 100, seed = 1) {
+  set.seed(seed)
+  n <- nrow(A); P <- A > 0; N <- A < 0
+  best <- NULL; best_cost <- Inf
+  for (r in seq_len(restarts)) {
+    cl <- sample(k, n, replace = TRUE)
+    repeat {
+      moved <- FALSE
+      for (i in sample(n)) {
+        others <- seq_len(n) != i
+        neg_in  <- sapply(1:k, function(h) sum(N[i, others & cl == h]))
+        pos_out <- sapply(1:k, function(h) sum(P[i, others & cl != h]))
+        cost_i  <- neg_in + pos_out
+        h_new   <- which.min(cost_i)
+        if (cost_i[h_new] < cost_i[cl[i]]) { cl[i] <- h_new; moved <- TRUE }
+      }
+      if (!moved) break
+    }
+    same <- outer(cl, cl, "==")
+    cost <- (sum(N & same) + sum(P & !same)) / 2
+    if (cost < best_cost) { best_cost <- cost; best <- cl }
+  }
+  list(membership = match(best, unique(best)), violations = best_cost)
+}
+```
+
+```{r signed-similarity}
+A_sim <- sign(pear_sim)
+diag(A_sim) <- 0
+m_sim <- sum(A_sim != 0) / 2
+
+frus <- signed_blockmodel_ls(A_sim, k = 2)
+blk  <- signed_blockmodel_ls(A_sim, k = k_cells)
+
+tibble(
+  Measure = c("Positive pairs (similar)", "Negative pairs (dissimilar)",
+              "Triangle index", "Walk index",
+              "Frustration index (lower bound, 2 groups)",
+              sprintf("Share of pairs consistent with %d blocks", k_cells)),
+  Value   = c(sum(A_sim > 0) / 2, sum(A_sim < 0) / 2,
+              round(triangle_index(A_sim), 3),
+              format(walk_index(A_sim), digits = 3, scientific = TRUE),
+              round(1 - frus$violations / m_sim, 3),
+              round(1 - blk$violations / m_sim, 3))
+) %>% kable(caption = "Structural balance of the signed similarity network")
+
+cat("Adjusted Rand index, signed blockmodel vs hierarchical cells:",
+    round(compare(blk$membership, V(g)$cell, method = "adjusted.rand"), 3), "\n")
+table(Hierarchical = V(g)$cell, Signed_Blockmodel = blk$membership)
+```
+
+**How to read these numbers.**
+
+* The **Balance Theorem** describes *two* opposed factions. The cells found
+  above number `r k_cells`, so strict balance cannot hold. Three people from
+  three different cells form a "dissimilar–dissimilar–dissimilar" triangle,
+  which counts as unbalanced. That is why the **triangle index**
+  (`r round(triangle_index(A_sim), 2)`) is only moderately high.
+* The **walk index** is essentially 0. In a complete graph of
+  `r vcount(g)` people, the number of long closed walks is astronomically
+  large, and the lesson notes that the index approaches its lower bound when
+  negative cycles are about as common as positive ones. On a dense,
+  multi-group network like this one it cannot tell degrees of imbalance
+  apart.
+* The **frustration index** gives the clearest answer. Two groups leave
+  `r round(100 * frus$violations / m_sim)`% of pairs inconsistent, while
+  `r k_cells` blocks leave only `r round(100 * blk$violations / m_sim)`%. The
+  similarity structure really does have more than two factions.
+
+The `r k_cells`-block signed partition reproduces several hierarchical cells
+exactly but merges others (see the cross-table), so the two methods **partly
+agree** (adjusted Rand
+`r round(compare(blk$membership, V(g)$cell, method = "adjusted.rand"), 2)`).
+
+```{r signnet-check, eval = requireNamespace("signnet", quietly = TRUE)}
+# Runs only if the signnet package is installed: cross-check with the lesson's package
+g_sim <- graph_from_adjacency_matrix(A_sim, mode = "undirected", weighted = "sign")
+c(triangles = signnet::balance_score(g_sim, method = "triangles"),
+  walk      = signnet::balance_score(g_sim, method = "walk"))
+```
+
+```{r signed-plot, fig.width = 11, fig.height = 9}
+# Lesson-style signed plot: strongest similar (green) and dissimilar (red) pairs only
+thr_pos <- quantile(pear_sim[upper.tri(pear_sim) & pear_sim > 0], 0.90)
+thr_neg <- quantile(pear_sim[upper.tri(pear_sim) & pear_sim < 0], 0.10)
+A_show  <- (pear_sim >= thr_pos) - (pear_sim <= thr_neg)
+diag(A_show) <- 0
+g_show <- graph_from_adjacency_matrix(A_show, mode = "undirected", weighted = "s")
+E(g_show)$sign <- ifelse(E(g_show)$s > 0, "+", "-")
+V(g_show)$cell <- factor(V(g)$cell)
+
+# Same node positions as the cell plot above. A force layout would pull the
+# "dissimilar" (negative) pairs together, which is the opposite of their meaning.
+ggraph(g_show, layout = "manual", x = layout_fr[, 1], y = layout_fr[, 2]) +
+  geom_edge_link(aes(color = sign, linetype = sign), alpha = 0.45) +
+  geom_node_point(aes(fill = cell), shape = 21, size = 4, colour = "white") +
+  geom_node_text(aes(label = name), size = 2.4, repel = TRUE) +
+  scale_edge_color_manual(values = c("+" = "green4", "-" = "red")) +
+  scale_edge_linetype_manual(values = c("+" = "solid", "-" = "dashed")) +
+  scale_fill_manual(values = cell_palette) +
+  labs(title = "Signed similarity network (Pearson)",
+       subtitle = "Green: 10% most similar pairs. Red: 10% most dissimilar pairs. Colour: cell. Positions as in the cell plot",
+       edge_color = "Sign", edge_linetype = "Sign", fill = "Cell") +
+  theme_graph()
+```
+
+## Cross-check with community detection
+
+The structural-equivalence cells are also compared with communities found by
+the Louvain algorithm, which groups people by *dense ties among themselves*
+rather than by *shared contacts*.
+
+```{r louvain}
+set.seed(42)
+louv <- cluster_louvain(g, weights = E(g)$weight)
+
+tibble(
+  Method     = c("Hierarchical (cosine, Ward.D2)", "Louvain"),
+  Groups     = c(k_cells, length(louv)),
+  Modularity = c(modularity(g, V(g)$cell, weights = E(g)$weight), modularity(louv))
+) %>% kable(digits = 3)
+
+cat("Adjusted Rand index between the two partitions:",
+    round(compare(V(g)$cell, membership(louv), method = "adjusted.rand"), 3), "\n")
+
+table(Cell = V(g)$cell, Louvain = membership(louv))
+```
+
+---
+
+# 4. Heterogeneity: who links dissimilar people?
+
+The similarity lesson ends by turning dissimilarity into a property of a
+single node: **a node is heterogeneous if its neighbours are dissimilar to
+each other**. Each person's tie strengths are turned into a distribution
+$p_{ij} = a_{ij} / \sum_k a_{ik}$, and the lesson's three measures are
+applied:
+
+* **Shannon entropy** $H(p) = -\sum_j p_j \log p_j$ and **Simpson diversity**
+  $S(p) = 1 - \sum_j p_j^2$ measure how evenly a person spreads their ties.
+* **Rao quadratic entropy** $R(p) = \sum_{j,k} p_j\, p_k\, d_{jk}$ also
+  accounts for how far apart the neighbours are, with
+  $d_{jk} = 1 - \text{cosine}_{jk}$. A person is heterogeneous when they
+  spread their ties evenly over **dissimilar** people, which is the profile
+  of a broker between cells.
+
+```{r heterogeneity}
+# Functions from the lesson
+shannon = function(p) {
+  x = p * log2(p)
+  x = replace(x, is.nan(x), 0)
+  return(-sum(x))
+}
+
+simpson = function(p) {
+  x = 1 - sum(p * p)
+  return(x)
+}
+
+rao = function(p, D) {
+  x = diag(p) %*% D %*% diag(p)
+  return(sum(c(x)))
+}
+
+heterogeneity = function(g, D, mode = "col") {
+  A = as_adjacency_matrix(g, attr = "weight", sparse = FALSE)
+  if (mode == "col") {
+    A = A %*% diag(1/colSums(A))
+    dim = 2
+  } else {
+    A = diag(1/rowSums(A)) %*% A
+    dim = 1
+  }
+  return(list(shannon = apply(A, dim, shannon),
+              simpson = apply(A, dim, simpson),
+              rao = apply(A, dim, rao, D)))
+}
+
+het <- heterogeneity(g, D = dissim)
+
+het_tab <- tibble(
+  Person      = V(g)$name,
+  Cell        = V(g)$cell,
+  Degree      = degree(g),
+  Cells_Reached = sapply(seq_len(vcount(g)), function(i)
+                   length(unique(V(g)$cell[neighbors(g, i)]))),
+  Shannon     = het$shannon,
+  Simpson     = het$simpson,
+  Rao         = het$rao
+) %>% arrange(desc(Rao))
+
+kable(head(het_tab, 12), digits = 3,
+      caption = "Most heterogeneous people (Rao quadratic entropy with d = 1 - cosine)")
+
+cat("Correlation of Rao with Shannon:", round(cor(het_tab$Rao, het_tab$Shannon), 2),
+    "| with the number of cells reached:", round(cor(het_tab$Rao, het_tab$Cells_Reached), 2), "\n")
+```
+
+Shannon and Simpson reward anyone with many evenly weighted ties. Rao
+rewards ties to people who are **unlike each other**, so its top names tend
+to be brokers whose contacts span several cells (see `Cells_Reached`).
+People whose ties all lie inside one tight clique score low on Rao even when
+they have many contacts. For example, Mohamed Atta has
+`r degree(g)["Mohamed Atta"]` contacts but a Rao score of only
+`r round(het$rao[V(g)$name == "Mohamed Atta"], 2)`, while Semaan Gaby Eid,
+with a similar number of contacts spread over
+`r het_tab$Cells_Reached[het_tab$Person == "Semaan Gaby Eid"]` cells, scores
+`r round(het$rao[V(g)$name == "Semaan Gaby Eid"], 2)`.
+
+---
+
+# 5. Conclusions
+
+* **Similarity.** By cosine, the most similar pairs are directly tied
+  members of tight cliques, such as the group linked to the 11 September
+  attacks and the telephone-centre contacts. They hold interchangeable
+  positions in the same sub-group. The only perfect match is a pair of
+  peripheral people who each have a single tie to the same person.
+  Pearson similarity, which corrects for chance, largely agrees (rank
+  correlation
+  `r round(cor(pair_df$Cosine, pair_df$Pearson, method = "spearman"), 2)`).
+* **Dissimilarity.** `r round(100 * n_zero / nrow(pair_df))`% of pairs share
+  no contacts, so cosine cannot rank them. Pearson can: its most negative
+  pairs are well-connected people in completely separate circles. Global
+  similarity shows that some pairs with no shared contacts are still close
+  through longer chains.
+* **Cells.** Clustering on $1 - \cos$ with Ward's method, with $k$ chosen by
+  modularity, gives **`r k_cells` cells**:
+    1. A large central cell around **Jamal Zougam, Imad Eddin Barakat,
+       Mohamed Chaoui and Amer Azizi**, including the group with
+       international Al Qaeda ties. It is the densest and most closed cell.
+    2. A cell around **Said Berrak, the Oulad Akcha family, Abderrahim Zbakh
+       and Jamal Ahmidan**, which also takes in the telephone-centre contacts.
+    3. A separate **Spanish group** (Jose Emilio Suarez, Antonio Toro,
+       Emilio Llamo, Ivan Granados, El Gitanillo and others). It is almost
+       entirely self-contained.
+    4. A small group around **Taysir Alouny and Mamoun Darkazanli**.
+    5. A **leftover group of peripheral people**, mostly relatives such as
+       the Almallah and Ahmidan brothers. Only
+       `r round(100 * internal_share[5])`% of its tie strength stays inside
+       it, so it is a set of people on the edges rather than a working cell.
+* **Robustness.** The cells match Louvain communities fairly well
+  (adjusted Rand
+  `r round(compare(V(g)$cell, membership(louv), method = "adjusted.rand"), 2)`)
+  and a signed blockmodel of the Pearson similarity network partly
+  (adjusted Rand
+  `r round(compare(blk$membership, V(g)$cell, method = "adjusted.rand"), 2)`).
+  The signed-networks lesson explains why strict structural balance does
+  not hold: balance implies *two* factions, but `r k_cells` blocks fit the
+  signed similarity network far better than 2
+  (`r round(100 * blk$violations / m_sim)`% vs
+  `r round(100 * frus$violations / m_sim)`% inconsistent pairs).
+* **Brokers.** Rao quadratic entropy picks out the people who spread their
+  ties over dissimilar contacts:
+  `r paste0(het_tab$Person[1:5], " (", het_tab$Cells_Reached[1:5], " cells)", collapse = ", ")`.
+  Most central by Katz centrality (total global similarity) is
+  **`r names(katz)[1]`**.
+* **Caveats.** The data come from newspaper reports, so they include
+  relatives and contacts as well as suspects, and press coverage may miss or
+  overstate ties. `r length(isolates)` people with no recorded ties could not
+  be placed in any cell.
+
+```{r session-info, echo = FALSE}
+cat("Rendered with", R.version.string, "| igraph", as.character(packageVersion("igraph")), "\n")
+```
